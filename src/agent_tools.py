@@ -1,3 +1,4 @@
+import atexit
 import os
 import urllib
 from pathlib import Path
@@ -6,7 +7,7 @@ import requests
 from dotenv import load_dotenv
 from langchain_core.tools import tool
 from langchain_openai import OpenAIEmbeddings
-from langchain_pinecone import PineconeVectorStore
+from qdrant_client import QdrantClient
 from sqlalchemy import create_engine, text
 
 # ==========================================
@@ -15,9 +16,7 @@ from sqlalchemy import create_engine, text
 script_dir = Path(__file__).resolve().parent
 project_root = script_dir.parent
 
-load_dotenv(dotenv_path=project_root / ".env")
-
-PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
+load_dotenv(dotenv_path=project_root / ".env", override=True)
 
 
 def get_cached_huggingface_embeddings(model_name: str):
@@ -47,15 +46,10 @@ db_port = os.getenv("SQL_SERVER_PORT", "1433")
 db_user = os.getenv("SQL_AGENT_USER", "USR_FDE_RO")
 db_password = os.getenv("SQL_AGENT_PASSWORD")
 
-if not PINECONE_API_KEY:
-    raise ValueError(
-        "CRITICAL: Ensure PINECONE_API_KEY is present in your active .env profile."
-    )
-
 if EMBEDDINGS_MODEL_SETTING == "OPENAI":
     print("🤖 Mode: Connecting to Cloud OpenAI Index (1536 Dim Space)...")
     embeddings = OpenAIEmbeddings()
-    INDEX_NAME = "fde-sop-index-openai"
+    COLLECTION_NAME = "fde-sop-index-openai"
 else:
     local_model_target = os.getenv("Local_Embedding_Model", "BAAI/bge-m3").strip()
 
@@ -81,10 +75,21 @@ else:
             model_name=local_model_target, model_kwargs={"device": "cpu"}
         )
 
-    INDEX_NAME = "fde-sop-index-local"
+    COLLECTION_NAME = "fde-sop-index-local"
 
-vector_store = PineconeVectorStore(index_name=INDEX_NAME, embedding=embeddings)
-retriever = vector_store.as_retriever(search_kwargs={"k": 2})
+
+def get_qdrant_client() -> QdrantClient:
+    """Local embedded Qdrant by default; set QDRANT_URL to use a Qdrant server (e.g. Docker) instead."""
+    qdrant_url = os.getenv("QDRANT_URL")
+    if qdrant_url:
+        return QdrantClient(url=qdrant_url)
+    qdrant_path = Path(os.getenv("QDRANT_PATH", project_root / "qdrant_data"))
+    qdrant_path.mkdir(parents=True, exist_ok=True)
+    return QdrantClient(path=str(qdrant_path))
+
+
+qdrant_client = get_qdrant_client()
+atexit.register(qdrant_client.close)
 
 # ==========================================
 # 2. CORE FDE AGENT TOOLS
@@ -167,18 +172,24 @@ def fetch_corridor_conditions(latitude: float, longitude: float) -> str:
 @tool
 def search_compliance_sop(query: str) -> str:
     """
-    Searches enterprise Standard Operating Procedures (SOPs) indexed in the Pinecone Vector DB.
+    Searches enterprise Standard Operating Procedures (SOPs) indexed in the local Qdrant Vector DB.
     Use this to retrieve regulatory thresholds, cold-chain breach mitigations, and rerouting rules.
     """
     try:
-        matched_docs = retriever.invoke(query)
-        if not matched_docs:
+        if not qdrant_client.collection_exists(COLLECTION_NAME):
+            return "No matching compliance clauses found. (SOP index not created yet - run scripts/ingest_sop_qdrant.py)"
+
+        query_vector = embeddings.embed_query(query)
+        matched_points = qdrant_client.query_points(
+            collection_name=COLLECTION_NAME, query=query_vector, limit=2
+        ).points
+        if not matched_points:
             return "No matching compliance clauses found."
 
         formatted_context = "\n\n".join(
             [
-                f"[Source: {doc.metadata.get('source_file', 'SOP')} | Format: {doc.metadata.get('file_format', 'RAW')}]\n{doc.page_content}"
-                for doc in matched_docs
+                f"[Source: {point.payload.get('source_file', 'SOP')} | Format: {point.payload.get('file_format', 'RAW')}]\n{point.payload.get('page_content', '')}"
+                for point in matched_points
             ]
         )
         return f"--- COMPLIANCE SOP CONTEXT ---\n{formatted_context}\n------------------------------"
@@ -200,7 +211,7 @@ if __name__ == "__main__":
     print("\n--- Testing Tool 2: Live Corridor API ---")
     print(fetch_corridor_conditions.invoke({"latitude": 33.77, "longitude": -118.19}))
 
-    print("\n--- Testing Tool 3: Pinecone Vector Retrieval ---")
+    print("\n--- Testing Tool 3: Qdrant Vector Retrieval ---")
     print(
         search_compliance_sop.invoke(
             "What are the temperature rules for fresh perishables?"

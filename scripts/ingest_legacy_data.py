@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 script_dir = Path(__file__).resolve().parent # points to experiment/phase-0
 project_root = script_dir.parents[0] # climbs up 1 levels to project root
 
-load_dotenv(project_root / ".env")
+load_dotenv(project_root / ".env", override=True)
 
 data_path = project_root / "data" / "raw" / "dynamic_supply_chain_logistics_dataset.csv"
 

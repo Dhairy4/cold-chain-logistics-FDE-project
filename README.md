@@ -2,7 +2,7 @@
 
 **Fleet Dispatch Enterprise (FDE)** cold-chain monitoring platform — an AI-powered "chat with your data" system for logistics stakeholders to investigate cold-chain anomalies, route disruptions, and compliance thresholds across an active fleet.
 
-The project combines a **LangGraph reasoning agent**, a **Streamlit dispatch console**, a **legacy MSSQL telemetry database**, and a **Pinecone vector index** of Standard Operating Procedures (SOPs) into a single decision-support workflow.
+The project combines a **LangGraph reasoning agent**, a **Streamlit dispatch console**, a **legacy MSSQL telemetry database**, and a **Qdrant vector index** of Standard Operating Procedures (SOPs) into a single decision-support workflow.
 
 ---
 
@@ -15,7 +15,7 @@ The project combines a **LangGraph reasoning agent**, a **Streamlit dispatch con
 | 🛡️ **Security & Audit Logs** | Admin-authenticated viewer for `FDE_VIEWS.AgentAuditLog` (agent execution traces stored in MSSQL). |
 | 🗄️ **Semantic SQL Layer** | Read-only view (`FDE_VIEWS.VW_ACTIVE_FLEET`) over a messy legacy schema, protecting raw tables from LLM access. |
 | 🌐 **Live Corridor API** | Real-time weather and corridor conditions via Open-Meteo for any GPS coordinate. |
-| 📚 **Pinecone SOP Index** | Incremental ingestion of compliance documents (`.md`, `.txt`, `.pdf`, `.csv`, `.xlsx`) into Pinecone with hash-based change detection. |
+| 📚 **Qdrant SOP Index** | Incremental ingestion of compliance documents (`.md`, `.txt`, `.pdf`, `.csv`, `.xlsx`) into Qdrant with hash-based change detection. |
 | 🔄 **Legacy Data Ingestion** | Pipeline to load raw CSV telemetry into the enterprise MSSQL schema. |
 
 ---
@@ -35,10 +35,10 @@ cold_chain_FDE_project/
 ├── data/
 │   ├── raw/                       # Raw source datasets (e.g. dynamic_supply_chain_logistics_dataset.csv)
 │   └── source/                    # Source metadata (e.g. data.txt)
-├── cache/                         # Ingestion hash cache (Pinecone incremental sync)
+├── cache/                         # Ingestion hash cache (Qdrant incremental sync)
 ├── scripts/
 │   ├── ingest_legacy_data.py      # Load CSV into legacy MSSQL table
-│   ├── ingest_sop_pinecone.py     # Ingest policy docs into Pinecone vector index
+│   ├── ingest_sop_qdrant.py     # Ingest policy docs into Qdrant vector index
 │   └── setup_security_view.sql    # MSSQL schema, view, and read-only agent login
 └── src/
     ├── orchestrator.py            # LangGraph agent graph + CLI chat loop
@@ -53,7 +53,7 @@ cold_chain_FDE_project/
 2. **LangGraph agent** (`orchestrator.py`) receives the query and decides which tool to call:
    - `query_telemetry_db` → reads `FDE_VIEWS.VW_ACTIVE_FLEET` in MSSQL
    - `fetch_corridor_conditions` → calls Open-Meteo weather API for GPS coordinates
-   - `search_compliance_sop` → semantic search over the Pinecone SOP index
+   - `search_compliance_sop` → semantic search over the Qdrant SOP index
 3. **Agent** formats findings into an executive summary, telemetry table, and action plan (per `system_prompt.txt`).
 4. **Audit trail** of every session, node, tool, and payload is silently written to `FDE_VIEWS.AgentAuditLog` for admin review.
 
@@ -63,10 +63,10 @@ cold_chain_FDE_project/
 
 - **Python 3.13** (managed with `uv`)
 - **LangGraph** + **LangChain** agent orchestration
-- **NVIDIA NIM** (`ChatNVIDIA`) LLM backend
+- **NVIDIA NIM** LLM backend (via `ChatOpenAI` pointed at NVIDIA's OpenAI-compatible endpoint)
 - **Streamlit** web UI
 - **Microsoft SQL Server 2022** (via Docker)
-- **Pinecone** vector database (SOPs)
+- **Qdrant** vector database (SOPs)
 - **Open-Meteo** live weather API
 - **Pandas / SQLAlchemy / pyodbc** data access
 
@@ -102,13 +102,17 @@ pip install -r requirements.txt
 Copy `.env` and adjust the values for your environment:
 
 ```ini
-# Vector DB
-PINECONE_API_KEY=your-pinecone-key
+# LLM
 NVIDIA_API_KEY=your-nvidia-api-key
 
 # Embedding Model
-EMBEDDING_MODEL=LOCAL
-LOCAL_EMBEDDING_MODEL_PATH=BAAI/bge-m3
+Embeddings_model=LOCAL
+Local_Embedding_Model=BAAI/bge-m3
+
+# Vector DB: local embedded Qdrant by default (no key/server needed).
+# Uncomment to use a Qdrant server instead (e.g. Docker on :6333):
+# QDRANT_URL=http://localhost:6333
+# QDRANT_PATH=./qdrant_data
 
 # SQL DB admin credentials
 SQL_ADMIN_USER=sa
@@ -131,34 +135,35 @@ docker-compose up -d
 
 This launches **MSSQL Server 2022** on `localhost:1433`.
 
-### 5. Initialize the database security layer
-
-Run the security setup script against your MSSQL instance to create the `FDE_VIEWS` schema, the `VW_ACTIVE_FLEET` semantic view, and the read-only agent login:
-
-```bash
-# Example using sqlcmd (adjust auth as needed)
-sqlcmd -S localhost,1433 -U sa -P '<admin-password>' -i scripts/setup_security_view.sql
-```
-
-### 6. Ingest legacy fleet telemetry
+### 5. Ingest legacy fleet telemetry
 
 Load the sample dataset into the legacy MSSQL table:
 
 ```bash
-python scripts/ingest_legacy_data.py
+uv run python scripts/ingest_legacy_data.py
 ```
 
 This reads `data/raw/dynamic_supply_chain_logistics_dataset.csv`, maps it to the legacy schema, and writes it to `dbo.TBL_SC_FLEET_HIST_RAW`.
 
-### 7. Ingest SOPs into Pinecone
+### 6. Initialize the database security layer
 
-Place compliance documents in `data/policy/` (or update the target directory in `scripts/ingest_sop_pinecone.py`), then run:
+Run this **after** Step 5 (the view depends on the ingested table). It creates the `FDE_VIEWS` schema, the `VW_ACTIVE_FLEET` semantic view, the `AgentAuditLog` table, and the read-only agent login (password taken from `.env`). It is idempotent — safe to re-run. There is no host `sqlcmd`, so run it inside the container:
 
 ```bash
-python scripts/ingest_sop_pinecone.py
+docker cp scripts/setup_security_view.sql legacy-mssql:/tmp/setup.sql
+docker exec legacy-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa \
+  -P "$SQL_ADMIN_PASSWORD" -C -v AgentPassword="$SQL_AGENT_PASSWORD" -i /tmp/setup.sql
 ```
 
-This creates/updates the Pinecone index (`fde-sop-index-local` or `fde-sop-index-openai`) and maintains a hash cache in `cache/ingestion_hash_cache.json` for incremental syncs.
+### 7. Ingest SOPs into Qdrant
+
+Place compliance documents in `data/policy/` (or update the target directory in `scripts/ingest_sop_qdrant.py`), then run:
+
+```bash
+python scripts/ingest_sop_qdrant.py
+```
+
+This creates/updates the local Qdrant collection (`fde-sop-index-local` or `fde-sop-index-openai`, stored in `qdrant_data/` by default — no API key or server needed) and maintains a hash cache in `cache/ingestion_hash_cache.json` for incremental syncs.
 
 ---
 

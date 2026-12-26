@@ -11,3 +11,7 @@ wheels/
 
 # Environment variables
 .env
+
+# Local Qdrant storage & ingestion cache
+qdrant_data/
+cache/

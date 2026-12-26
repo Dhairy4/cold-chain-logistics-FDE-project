@@ -1,10 +1,11 @@
+import os
 import sys
 from pathlib import Path
 from typing import Annotated, TypedDict
 
 from dotenv import load_dotenv
 from langchain_core.messages import BaseMessage, SystemMessage
-from langchain_nvidia_ai_endpoints import ChatNVIDIA
+from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import START, StateGraph
 from langgraph.graph.message import add_messages
@@ -26,7 +27,7 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 
-load_dotenv(project_root / ".env")
+load_dotenv(project_root / ".env", override=True)
 
 
 class AgentState(TypedDict):
@@ -38,7 +39,14 @@ class AgentState(TypedDict):
 # ==========================================
 
 
-llm = ChatNVIDIA(model="nvidia/nemotron-3.5-super-vl-120b-a12b")
+# NVIDIA NIM via its OpenAI-compatible endpoint. (ChatNVIDIA from
+# langchain-nvidia-ai-endpoints returns 403 with current NIM catalogs.)
+llm = ChatOpenAI(
+    model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+    base_url="https://integrate.api.nvidia.com/v1",
+    api_key=os.getenv("NVIDIA_API_KEY"),
+    temperature=0.2,
+)
 
 fde_tools = [query_telemetry_db, fetch_corridor_conditions, search_compliance_sop]
 llm_with_tools = llm.bind_tools(fde_tools)
@@ -86,7 +94,10 @@ if __name__ == "__main__":
     fde_agent.invoke({"messages": [system_prompt]}, config=thread_config)
 
     while True:
-        user_input = input("\nDispatcher > ")
+        try:
+            user_input = input("\nDispatcher > ")
+        except EOFError:
+            break
         if user_input.lower() in ["exit", "quit"]:
             break
 

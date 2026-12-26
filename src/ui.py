@@ -20,7 +20,7 @@ project_root = script_dir.parent  # climbs to project root
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-load_dotenv(project_root / ".env")
+load_dotenv(project_root / ".env", override=True)
 
 # Import the compiled graph and tools list dynamically
 from src.orchestrator import fde_agent
@@ -83,8 +83,8 @@ st.set_page_config(
 st.markdown(
     """
 <style>
-    .stApp { background-color: #0B0E14; color: #E2E8F0; }
-    div[data-testid="stSidebar"] { background-color: #111622; border-right: 1px solid #1E293B; }
+    .stApp { background-color: #0B0E14; color: #E6EDF7; }
+    div[data-testid="stSidebar"] { background-color: #151E2E; border-right: 1px solid #1E293B; }
     .stMarkdown code { background-color: #1E293B !important; color: #38BDF8 !important; }
 </style>
 """,

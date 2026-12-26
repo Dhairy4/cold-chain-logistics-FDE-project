@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   legacy-mssql:
     image: mcr.microsoft.com/mssql/server:2022-latest
@@ -7,8 +5,11 @@ services:
     ports:
       - "1433:1433"
     environment:
+      # Single source of truth: SQL_ADMIN_PASSWORD in .env
+      # (only applied when the mssql_data volume is first initialized;
+      #  for an existing volume the password is changed with ALTER LOGIN)
       - ACCEPT_EULA=Y
-      - MSSQL_SA_PASSWORD=FdeEnterprisePass123!
+      - MSSQL_SA_PASSWORD=${SQL_ADMIN_PASSWORD:?SQL_ADMIN_PASSWORD must be set in .env}
     volumes:
       - mssql_data:/var/opt/mssql
     restart: unless-stopped

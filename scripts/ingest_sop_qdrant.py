@@ -1,16 +1,25 @@
 import os
 import hashlib
 import json
+import uuid
 from pathlib import Path
 from dotenv import load_dotenv
 import pandas as pd
-import pypdf  
+import pypdf
 
-from pinecone import Pinecone, ServerlessSpec
 from langchain_openai import OpenAIEmbeddings
-from langchain_pinecone import PineconeVectorStore
 from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
+from qdrant_client import QdrantClient
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    FilterSelector,
+    MatchValue,
+    PointStruct,
+    VectorParams,
+)
 
 
 # ==========================================
@@ -19,12 +28,7 @@ from langchain_core.documents import Document
 
 script_dir = Path(__file__).resolve().parent
 project_root = script_dir.parent
-load_dotenv(project_root / ".env")
-
-PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
-
-if not PINECONE_API_KEY:
-    raise ValueError("PINECONE_API_KEY is not set in the environment variables.")
+load_dotenv(project_root / ".env", override=True)
 
 # setup clear production data cache path
 cache_dir = project_root / "cache"
@@ -50,48 +54,57 @@ EMBEDDINGS_MODEL_SETTING = os.getenv("Embeddings_model", "LOCAL").strip().upper(
 if EMBEDDINGS_MODEL_SETTING == "OPENAI":
     print("🤖 Mode: Utilizing Cloud OpenAI Embeddings (1536 Dim)...")
     embeddings = OpenAIEmbeddings()
-    INDEX_NAME = "fde-sop-index-openai"  # Isolated OpenAI Index
-    TARGET_DIMENSION = 1536
+    COLLECTION_NAME = "fde-sop-index-openai"  # Isolated OpenAI Collection
 else:
     # Read the explicit model identifier casing string from the .env parameters
     local_model_target = os.getenv("Local_Embedding_Model", "BAAI/bge-m3").strip()
 
-    print(f"🤗 Mode: Local Fallback Settings Activated. Launching [{local_model_target}] (1024 Dim)...")
+    print(f"🤗 Mode: Local Fallback Settings Activated. Launching [{local_model_target}]...")
     from langchain_huggingface import HuggingFaceEmbeddings
     embeddings = HuggingFaceEmbeddings(
         model_name=local_model_target,   # Passes parameter dynamically
         model_kwargs={'device': 'cpu'}
     )
-    INDEX_NAME = "fde-sop-index-local"   # Isolated Local Model Index
-    TARGET_DIMENSION = 1024              # Standard width for BGE-M3
+    COLLECTION_NAME = "fde-sop-index-local"   # Isolated Local Model Collection
+
+# Derive the vector width from the actual embedding model instead of hardcoding it
+TARGET_DIMENSION = len(embeddings.embed_query("dimension probe"))
 
 # ==========================================
-# 3. PINECONE PROVISIONING
+# 3. QDRANT PROVISIONING (LOCAL)
 # ==========================================
-print(f"Connecting to Pinecone Index Target: [{INDEX_NAME}]...")
-pc = Pinecone(api_key=PINECONE_API_KEY)
+print(f"Connecting to Qdrant Collection Target: [{COLLECTION_NAME}]...")
 
-existing_indexes = pc.list_indexes().names()
+qdrant_url = os.getenv("QDRANT_URL")
+if qdrant_url:
+    qdrant_client = QdrantClient(url=qdrant_url)
+else:
+    qdrant_path = Path(os.getenv("QDRANT_PATH", project_root / "qdrant_data"))
+    qdrant_path.mkdir(parents=True, exist_ok=True)
+    qdrant_client = QdrantClient(path=str(qdrant_path))
 
-# Self-healing verification in case an index was created with a wrong legacy dimension
-if INDEX_NAME in existing_indexes:
-    desc = pc.describe_index(INDEX_NAME)
-    if desc.dimension != TARGET_DIMENSION:
-        print(f"⚠️ Fixing tracking: Purging mismatched {desc.dimension} dim index...")
-        pc.delete_index(INDEX_NAME)
-        existing_indexes = [name for name in existing_indexes if name != INDEX_NAME]
+# Self-healing verification in case a collection was created with a wrong legacy dimension
+if qdrant_client.collection_exists(COLLECTION_NAME):
+    existing_dim = qdrant_client.get_collection(COLLECTION_NAME).config.params.vectors.size
+    if existing_dim != TARGET_DIMENSION:
+        print(f"⚠️ Fixing tracking: Purging mismatched {existing_dim} dim collection...")
+        qdrant_client.delete_collection(COLLECTION_NAME)
 
-if INDEX_NAME not in existing_indexes:
-    print(f"Creating isolated target index: {INDEX_NAME} ({TARGET_DIMENSION} Dim)...")
-    pc.create_index(
-        name=INDEX_NAME,
-        dimension=TARGET_DIMENSION, 
-        metric="cosine",
-        spec=ServerlessSpec(cloud="aws", region="us-east-1")
+if not qdrant_client.collection_exists(COLLECTION_NAME):
+    print(f"Creating isolated target collection: {COLLECTION_NAME} ({TARGET_DIMENSION} Dim)...")
+    qdrant_client.create_collection(
+        collection_name=COLLECTION_NAME,
+        vectors_config=VectorParams(size=TARGET_DIMENSION, distance=Distance.COSINE),
     )
 
-index_client = pc.Index(INDEX_NAME)
-vector_store = PineconeVectorStore(index_name=INDEX_NAME, embedding=embeddings)
+
+def delete_file_points(file_name: str):
+    qdrant_client.delete(
+        collection_name=COLLECTION_NAME,
+        points_selector=FilterSelector(
+            filter=Filter(must=[FieldCondition(key="source_file", match=MatchValue(value=file_name))])
+        ),
+    )
 
 # ==========================================
 # 4. ROBUST POLYMORPHIC PARSER
@@ -177,9 +190,9 @@ current_filenames = set(current_files.keys())
 deleted_files = cached_filenames - current_filenames
 
 for deleted_file in deleted_files:
-    print(f"🗑️ Detected deleted file: {deleted_file}. Purging from Pinecone...")
+    print(f"🗑️ Detected deleted file: {deleted_file}. Purging from Qdrant...")
     try:
-        index_client.delete(filter={"source_file": {"$eq": deleted_file}})
+        delete_file_points(deleted_file)
         cache_modified = True
     except Exception as e:
         print(f"  ❌ Failed to purge {deleted_file}: {e}")
@@ -198,9 +211,9 @@ for file_name, file_path in current_files.items():
     
     try:
         try:
-            index_client.delete(filter={"source_file": {"$eq": file_name}})
+            delete_file_points(file_name)
         except Exception:
-            pass 
+            pass
         
         chunks = parse_and_chunk_document(file_path)
         if not chunks:
@@ -217,11 +230,19 @@ for file_name, file_path in current_files.items():
         batch_size = 100
         total_chunks = len(chunks)
         print(f"  📤 Upserting {total_chunks} chunk(s) in batches of {batch_size}...")
-        
+
+        vectors = embeddings.embed_documents([chunk.page_content for chunk in chunks])
+        points = [
+            PointStruct(
+                id=str(uuid.uuid5(uuid.NAMESPACE_URL, explicit_id)),
+                vector=vector,
+                payload={"page_content": chunk.page_content, **chunk.metadata},
+            )
+            for chunk, vector, explicit_id in zip(chunks, vectors, explicit_ids)
+        ]
+
         for i in range(0, total_chunks, batch_size):
-            batch_docs = chunks[i : i + batch_size]
-            batch_ids = explicit_ids[i : i + batch_size]
-            vector_store.add_documents(documents=batch_docs, ids=batch_ids)
+            qdrant_client.upsert(collection_name=COLLECTION_NAME, points=points[i : i + batch_size])
             
     except Exception as e:
         print(f"❌ Error during ingestion of {file_name}: {e}")
@@ -236,3 +257,5 @@ if cache_modified:
     print("✅ Ingestion & cache update complete.")
 else:
     print("🌴 Index is already up-to-date.")
+
+qdrant_client.close()
